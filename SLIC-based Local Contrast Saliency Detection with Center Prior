@@ -1,0 +1,143 @@
+import numpy as np
+import cv2
+from skimage.segmentation import slic
+from skimage.color import rgb2lab
+import matplotlib.image as mpimg
+import matplotlib.pyplot as plt
+import os
+
+def local_contrast_saliency(image_path, n_segments=200, compactness=10, neighbor_radius=2):
+    try:
+        img_rgb = mpimg.imread(image_path)
+        if img_rgb.shape[-1] == 4:
+            img_rgb = img_rgb[:, :, :3]
+    except Exception as e:
+        print(f"⚠️ 读取失败: {image_path}, 错误信息: {e}")
+        return None, None, None
+
+    if img_rgb.dtype == np.uint8:
+        img_rgb = img_rgb / 255.0
+
+    h, w, _ = img_rgb.shape
+
+    # 1. SLIC 分割
+    segments = slic(img_rgb, n_segments=n_segments, compactness=compactness, start_label=0)
+    n_superpixels = segments.max() + 1
+
+    # 2. 提取特征 (Lab颜色 + 空间坐标)
+    img_lab = rgb2lab(img_rgb)
+    sp_colors = np.zeros((n_superpixels, 3))
+    sp_centers = np.zeros((n_superpixels, 2))
+
+    for i in range(n_superpixels):
+        mask = (segments == i)
+        if mask.sum() == 0: continue
+        sp_colors[i] = img_lab[mask].mean(axis=0)
+        ys, xs = np.where(mask)
+        sp_centers[i] = [ys.mean(), xs.mean()]
+
+    # 3. 构建邻接图
+    adj = {i: set() for i in range(n_superpixels)}
+    right_diff = segments[:, :-1] != segments[:, 1:]
+    for y, x in zip(*np.where(right_diff)):
+        id1, id2 = segments[y, x], segments[y, x+1]
+        adj[id1].add(id2); adj[id2].add(id1)
+    down_diff = segments[:-1, :] != segments[1:, :]
+    for y, x in zip(*np.where(down_diff)):
+        id1, id2 = segments[y, x], segments[y+1, x]
+        adj[id1].add(id2); adj[id2].add(id1)
+
+    # 4. 计算显著值（加入边缘惩罚：越靠边缘权重越低）
+    saliency = np.zeros(n_superpixels)
+    # 计算图像中心点
+    center_y, center_x = h / 2.0, w / 2.0
+    max_dist_to_center = np.sqrt(center_y**2 + center_x**2)
+
+    for i in range(n_superpixels):
+        # BFS 搜索邻居
+        visited = {i}
+        current_level = {i}
+        for _ in range(neighbor_radius):
+            next_level = set()
+            for node in current_level:
+                next_level.update(adj[node])
+            next_level -= visited
+            visited.update(next_level)
+            current_level = next_level
+
+        neighbor_list = list(visited)
+        if len(neighbor_list) <= 1: continue
+
+        color_i = sp_colors[i]
+        dists = []
+        for j in neighbor_list:
+            if i == j: continue
+            # 颜色欧式距离
+            d = np.linalg.norm(color_i - sp_colors[j])
+            dists.append(d)
+
+        # 局部对比度基础得分
+        base_score = np.mean(dists) if dists else 0
+
+        # 计算当前块到图像中心的距离
+        y_i, x_i = sp_centers[i]
+        dist_to_center = np.sqrt((y_i - center_y)**2 + (x_i - center_x)**2)
+        
+        # 边缘惩罚：越靠边缘，权重越低（权重范围 0.2 到 1.0）
+        # 这个简单公式能极大地过滤掉背景（如草地、天空边缘）的干扰
+        spatial_weight = 1.0 - 0.8 * (dist_to_center / max_dist_to_center)
+        
+        # 最终得分 = 局部对比度 * 空间中心权重
+        saliency[i] = base_score * spatial_weight
+
+    # 5. 归一化到 0 ~ 1 之间
+    if saliency.max() > saliency.min():
+        saliency_norm = (saliency - saliency.min()) / (saliency.max() - saliency.min())
+    else:
+        saliency_norm = np.zeros_like(saliency)
+
+    # 6. 生成最终显著图
+    saliency_map = np.zeros((h, w))
+    for i in range(n_superpixels):
+        saliency_map[segments == i] = saliency_norm[i]
+
+    return img_rgb, saliency_map, saliency_norm
+
+
+def process_and_save(img_rgb, saliency_map, img_name, save_dir):
+    base_name = os.path.splitext(img_name)[0]
+    
+    # 1. 保存原图
+    save_path_ori = os.path.join(save_dir, f"{base_name}_原图.jpg")
+    plt.imsave(save_path_ori, img_rgb)
+    
+    # 2. 保存冷暖热力图 (使用 'jet' 色带，低值偏蓝冷，高值偏红暖)
+    save_path_heat = os.path.join(save_dir, f"{base_name}_冷暖热力图.jpg")
+    # 注意这里不加 cmap='gray'，默认使用 jet 或 hot 色带
+    plt.imsave(save_path_heat, saliency_map, cmap='jet') 
+    
+    print(f"   ✅ 成功保存: {base_name}_冷暖热力图.jpg")
+
+
+if __name__ == '__main__':
+    folder_path = r"C:\Users\lenovo\Desktop\显著性检测预备集"
+    ext = "webp"  
+    
+    save_dir = os.path.join(folder_path, "output")
+    if not os.path.exists(save_dir):
+        os.makedirs(save_dir)
+    
+    print(f"📁 准备将结果保存到: {save_dir}\n")
+    
+    for i in range(1, 21):
+        image_name = f"{i}.{ext}"
+        image_path = os.path.join(folder_path, image_name)
+        
+        print(f"正在处理: {image_name} ...")
+        
+        img, sal_map, sal_norm = local_contrast_saliency(image_path, n_segments=150, neighbor_radius=2)
+        
+        if img is not None:
+            process_and_save(img, sal_map, image_name, save_dir)
+            
+    print("\n🎉 处理完毕！")
